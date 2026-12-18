@@ -1,0 +1,820 @@
+---
+title: "İST489 Zaman Serileri Analizi – Dönem Ödevi"
+author: "Miray İnci Başaran"
+date: "`r format(Sys.Date(), '%d.%m.%Y')`"
+output:
+  word_document:
+    toc: true
+    toc_depth: 3
+  pdf_document:
+    toc: true
+    toc_depth: '3'
+toc-title: İçindekiler
+subtitle: Türkiye'ye Gelen Yabancı Ziyaretçi Sayısı (Ocak 2013 – Aralık 2019, aylık)
+---
+
+```{r setup, include=FALSE}
+# Word çıktısında kod ve ham konsol çıktısı yer almaz; tablolar results = "asis" ile yazdırılır
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE, results = "hide",
+                      fig.width = 8, fig.height = 3.6, fig.align = "center")
+# Word çıktısında Türkçe karakterlerin bozulmaması için
+if (.Platform$OS.type == "windows") {
+  invisible(Sys.setlocale("LC_ALL", "Turkish"))
+} else {
+  invisible(Sys.setlocale("LC_CTYPE", "C.UTF-8"))
+}
+```
+
+```{r paketler}
+library(forecast)   # ts işlemleri, Acf/Pacf, ma, tslm, ets, Arima, auto.arima
+library(lmtest)     # coeftest, dwtest
+```
+
+```{r yardimci}
+# ---------------- Yardımcı fonksiyonlar ----------------
+# HKO = sqrt( hata kareler toplamı / (n - k) ), k = parametre sayısı
+HKO <- function(hata, k) {
+  hata <- as.numeric(hata)
+  sqrt(sum(hata^2, na.rm = TRUE) / (sum(!is.na(hata)) - k))
+}
+# Sayıları Türkçe ondalık virgülle yazmak için
+fmt   <- function(x, d = 3) trimws(format(round(x, d), decimal.mark = ",", nsmall = d))
+fmt_p <- function(p) ifelse(p < 0.001, "< 0,001", fmt(p, 3))
+# Metin içinde "p = 0,012" ya da "p < 0,001"
+p_yaz <- function(p) ifelse(p < 0.001, "p < 0,001", paste0("p = ", fmt(p, 3)))
+# Şekil ve tablo numaraları
+S <- 0; T_no <- 0
+sekil <- function(baslik) { S <<- S + 1; paste0("Şekil ", S, ". ", baslik) }
+# Word tablosu (pipe table); sütun genişlikleri göreli olarak verilir
+tablo_yaz <- function(df, basliklar, genislik, baslik, hiza = NULL) {
+  T_no <<- T_no + 1
+  if (is.null(hiza)) hiza <- rep("l", ncol(df))
+  ayrac <- mapply(function(g, h) {
+    d <- strrep("-", g)
+    if (h == "c") paste0(":", substr(d, 2, g - 1), ":") else if (h == "r") paste0(substr(d, 1, g - 1), ":") else d
+  }, genislik, hiza)
+  satir <- function(x) paste0("| ", paste(x, collapse = " | "), " |")
+  cat("\n", satir(basliklar), "\n", paste0("|", paste(ayrac, collapse = "|"), "|"), "\n", sep = "")
+  for (i in seq_len(nrow(df))) cat(satir(as.character(unlist(df[i, ]))), "\n", sep = "")
+  cat("\nTable: Tablo ", T_no, ". ", baslik, "\n\n", sep = "")
+}
+aylar <- c("Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran",
+           "Temmuz", "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık")
+# ACF / PACF: güven sınırı ve sınırı aşan gecikmeler
+acf_asan <- function(x, lag.max = 42, kismi = FALSE) {
+  x <- na.omit(as.numeric(x))
+  r <- if (kismi) Pacf(x, lag.max = lag.max, plot = FALSE)$acf[, 1, 1]
+       else Acf(x, lag.max = lag.max, plot = FALSE)$acf[-1, 1, 1]
+  sinir <- 2 / sqrt(length(x))
+  list(sinir = sinir, asan = which(abs(r) > sinir))
+}
+asan_metin <- function(a) {
+  if (length(a$asan) == 0) "hiçbir gecikmede güven sınırları aşılmamaktadır"
+  else if (length(a$asan) > 6)
+    paste0(ifelse(1 %in% a$asan, "başta birinci gecikme olmak üzere ", ""), "çok sayıda gecikmede güven sınırları aşılmaktadır")
+  else paste0(paste(a$asan, collapse = ", "), ifelse(length(a$asan) == 1, ". gecikmede", ". gecikmelerde"), " güven sınırları aşılmaktadır")
+}
+# Hata ACF yorumu: sınırı aşan ilişki sayısı ve birinci gecikme kontrolü
+hata_acf_yorum <- function(e) {
+  a <- acf_asan(e); p <- acf_asan(e, kismi = TRUE)
+  karar <- if (length(a$asan) <= 2 && !(1 %in% a$asan))
+    "Güven sınırlarını aşan ilişkilerin sayısı bir ikiyi geçmediği ve bunlar arasında birinci gecikme bulunmadığı için ACF grafiği hata serisinin akgürültü olduğu varsayımıyla çelişmemektedir."
+  else if (1 %in% a$asan)
+    "Birinci gecikmedeki ilişkinin güven sınırlarını aşması, hatalar arasında ilişki kaldığını göstermektedir."
+  else
+    "Güven sınırlarını aşan ilişkilerin sayısının bir ikiyi geçmesi, hatalar arasında ilişki kaldığını göstermektedir."
+  paste0("Hata serisinin ACF grafiğinde (güven sınırı ±", fmt(a$sinir, 2), ") ", asan_metin(a),
+         "; PACF grafiğinde ise ", asan_metin(p), ". ", karar)
+}
+# Box-Ljung testi: 1, 2, ..., 24. gecikmeler (fitdf > 0 ise serbestlik derecesi pozitif olsun diye k + 1'den başlar)
+lb_hesap <- function(e, fitdf = 0) {
+  e <- as.numeric(e)
+  do.call(rbind, lapply((fitdf + 1):24, function(m) {
+    b <- Box.test(e, lag = m, type = "Ljung", fitdf = fitdf)
+    data.frame(Gecikme = m, Q = unname(b$statistic), sd = unname(b$parameter), p = b$p.value)
+  }))
+}
+# Tabloda gösterilecek satırlar: hatalar akgürültüyse 24. gecikmeye kadar tümü, değilse ilk 3 gecikme
+lb_goster <- function(lb) if (all(lb$p > 0.05)) lb else head(lb, 3)
+lb_tablo <- function(e, baslik, fitdf = 0) {
+  lb <- lb_hesap(e, fitdf)                       # karar 24 gecikmenin tümüne göre verilir
+  g  <- lb_goster(lb)
+  tablo_yaz(data.frame(g$Gecikme, fmt(g$Q, 2), g$sd, fmt_p(g$p)),
+            c("Gecikme (k)", "Q değeri", "Serbestlik derecesi", "p değeri"),
+            c(24, 24, 30, 24), baslik, rep("c", 4))
+  invisible(lb)
+}
+lb_yorum <- function(lb) {
+  if (all(lb$p > 0.05))
+    paste0("Tablo ", T_no, " incelendiğinde, ", max(lb$Gecikme), ". gecikmeye kadar tüm gecikmelerde p > 0,05 olduğundan H₀ hipotezi (hatalar akgürültüdür) reddedilememektedir. Hata serisi akgürültü serisidir.")
+  else {
+    g <- lb_goster(lb); red <- g$Gecikme[g$p <= 0.05]
+    paste0("Tablo ", T_no, " incelendiğinde, ", paste(red, collapse = ", "),
+           ifelse(length(red) == 1, ". gecikmede", ". gecikmelerde"), " p < 0,05 olduğundan H₀ hipotezi (hatalar akgürültüdür) reddedilmektedir. Hata serisi akgürültü serisi değildir.")
+  }
+}
+# Orijinal seri, tahmin serisi, alt ve üst sınırların birlikte grafiği
+uyum_grafik <- function(seri, tahmin, alt, ust, baslik = "") {
+  plot(seri, xlab = "Zaman", ylab = "Milyon kişi", col = 4, lwd = 2, main = baslik,
+       ylim = range(c(seri, alt, ust), na.rm = TRUE))
+  lines(tahmin, col = 2, lty = 2, lwd = 2)
+  lines(alt, col = 3, lty = 3, lwd = 2)
+  lines(ust, col = 6, lty = 3, lwd = 2)
+  legend("topleft", c("Orijinal seri", "Tahmin serisi", "Alt sınır", "Üst sınır"),
+         col = c(4, 2, 3, 6), lty = c(1, 2, 3, 3), lwd = 2, cex = 0.7, bg = "white")
+}
+# ACF ve PACF yan yana: her zaman 42 gecikme, eksen -1 ile 1 arası
+acf_cift <- function(x, lag.max = 42) {
+  par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+  Acf(x,  lag.max = lag.max, ylim = c(-1, 1), lwd = 3, main = "ACF", xlab = "Gecikme")
+  Pacf(x, lag.max = lag.max, ylim = c(-1, 1), lwd = 3, main = "PACF", ylab = "PACF", xlab = "Gecikme")
+  par(mfrow = c(1, 1))
+}
+# R'daki katsayı adlarını tablolarda okunur adlara çevirir
+terim_ad <- function(x) {
+  sozluk <- c("(Intercept)" = "Sabit", zaman = "t", trend = "t",
+              sin1 = "sin(2πt/12)", cos1 = "cos(2πt/12)", sin2 = "sin(4πt/12)", cos2 = "cos(4πt/12)",
+              s1 = "t·sin(2πt/12)", c1 = "t·cos(2πt/12)", s2 = "t·sin(4πt/12)", c2 = "t·cos(4πt/12)")
+  alt <- c("₁", "₂", "₃", "₄", "₅")
+  sapply(x, function(a) {
+    if (a %in% names(sozluk)) return(sozluk[[a]])
+    k <- as.integer(gsub("\\D", "", a))
+    switch(gsub("\\d", "", a), ar = paste0("φ", alt[k]), ma = paste0("θ", alt[k]),
+           sar = paste0("Φ", alt[k]), sma = paste0("Θ", alt[k]), a)
+  }, USE.NAMES = FALSE)
+}
+reg_tablo <- function(model, baslik, adlar = NULL) {
+  ct <- summary(model)$coefficients
+  if (is.null(adlar)) adlar <- terim_ad(rownames(ct))
+  tablo_yaz(data.frame(adlar, fmt(ct[, 1], 4), fmt(ct[, 2], 4), fmt(ct[, 3], 2), fmt_p(ct[, 4]),
+                       ifelse(ct[, 4] < 0.05, "Önemli", "Önemsiz")),
+            c("Terim", "Tahmin", "Std. hata", "t", "p değeri", "Sonuç"),
+            c(24, 20, 20, 16, 20, 20), baslik, c("l", "r", "r", "r", "r", "l"))
+}
+ts_yap <- function(x) ts(x, start = c(2013, 1), frequency = 12)
+```
+
+```{r veri}
+veri <- read.csv("data/foreign_visitors_2013_2019.csv")
+seri <- ts(veri$ziyaretci / 1e6, start = c(2013, 1), frequency = 12)
+n <- length(seri)
+```
+
+# 1. Giriş
+
+Turizm, döviz geliri ve istihdam üzerindeki etkisi nedeniyle Türkiye ekonomisinin en önemli sektörlerinden biridir. Ülkeye gelen yabancı ziyaretçi sayısı, sektörün durumunu izlemede kullanılan temel göstergelerden biridir. Bu sayının doğru öngörülmesi; konaklama, ulaştırma ve tanıtım faaliyetlerinin planlanmasına yol gösterir.
+
+Bu çalışmada T.C. Kültür ve Turizm Bakanlığı tarafından yayımlanan Sınır Giriş-Çıkış İstatistikleri kapsamındaki Türkiye'ye gelen aylık yabancı ziyaretçi sayısı serisi kullanılmıştır [1]. Bakanlığın aylık tabloları, bu tabloları birebir yayımlayan kaynaklardan derlenmiştir [2–4]. İnceleme dönemi Ocak 2013 – Aralık 2019 olup seri 84 aylık gözlemden oluşmaktadır.
+
+Çalışmanın amacı, serideki trend ve mevsimselliği grafikler yardımıyla belirlemek, seriye uygun zaman serisi yöntemlerini uygulamak [5], hata serilerinin akgürültü olup olmadığını inceleyerek yöntemlerin geçerliliğini değerlendirmek ve geçerli yöntemleri karşılaştırarak 2020 yılı için öngörüde bulunmaktır. Analizler R programında yapılmıştır.
+
+Çalışmada hipotez testlerinde anlamlılık düzeyi α = 0,05 alınmıştır. Hata serilerinin akgürültü olup olmadığı ACF ve PACF grafikleri ile 24. gecikmeye kadar Box-Ljung testiyle incelenmiştir. Box-Ljung tablolarında hata serisi akgürültü ise 24. gecikmeye kadar tüm gecikmeler, akgürültü değilse ilk 3 gecikme verilmiştir. Geçerli yöntemler hata kareler ortalamasının karekökü (HKO) ile karşılaştırılmıştır:
+
+$$HKO = \sqrt{\frac{\sum_{t=1}^{n} e_t^2}{n-k}}$$
+
+Burada $e_t$ hata serisini, $k$ ise yöntemde tahmin edilen parametre sayısını göstermektedir.
+
+# 2. Veri Setinin Tanıtımı ve Temel Adımlar
+
+## 2.1 Zaman Serisinin Tanımlanması
+
+Veri, CSV biçiminde R ortamına aktarılmış ve Ocak 2013'ten başlayan aylık bir zaman serisi olarak tanımlanmıştır. Okumayı kolaylaştırmak için değerler milyon kişi cinsine çevrilmiştir. Seri aylık gözlemlerden oluştuğu için mevsimsel periyodun başlangıçta 12 olduğu varsayılmış (frequency = 12), bu varsayım ilerleyen bölümlerde ACF grafikleriyle sınanmıştır. Seride eksik gözlem bulunmamaktadır. Aylık ziyaretçi sayısı en az `r fmt(min(seri), 2)` milyon, en fazla `r fmt(max(seri), 2)` milyon kişi olup ortalaması `r fmt(mean(seri), 2)` milyon kişidir.
+
+## 2.2 Zaman Serisi Grafiği
+
+```{r grafik, fig.cap=sekil("Türkiye'ye gelen aylık yabancı ziyaretçi sayısı (milyon kişi)")}
+ts.plot(seri, xlab = "Zaman", ylab = "Milyon kişi", lwd = 2, col = 4)
+```
+
+Şekil `r S` incelendiğinde, ziyaretçi sayısının her yıl temmuz–ağustos aylarında en yüksek, ocak–şubat aylarında en düşük düzeye ulaştığı görülmektedir. Bu desenin her yıl tekrarlanması, seride periyodu 12 olan mevsimsel dalgalanma bulunduğunu düşündürmektedir. Serinin düzeyi 2013–2015 arasında hafif artmış, 2016 yılında turizmdeki daralmaya bağlı olarak belirgin biçimde düşmüş, 2017'den itibaren ise güçlü bir yükselişe geçmiştir. Dönem genelinde artan yönlü bir trend bulunmakta, serinin ortalaması zaman içinde değişmektedir.
+
+Yaz aylarındaki zirveler `r fmt(max(window(seri, end = c(2013, 12))), 1)` milyondan `r fmt(max(seri), 1)` milyona yükselirken kış aylarındaki dip değerler yalnızca `r fmt(min(window(seri, end = c(2013, 12))), 1)` milyondan `r fmt(min(window(seri, start = c(2019, 1))), 1)` milyona çıkmıştır. Mevsimsel dalgalanmanın genliğinin serinin düzeyiyle birlikte büyümesi, serinin çarpımsal yapıya daha uygun olduğuna işaret etmektedir. Bu nedenle her yöntem hem toplamsal hem çarpımsal olarak uygulanmıştır.
+
+## 2.3 ACF ve PACF Grafikleri
+
+```{r acf-orijinal, fig.cap=sekil("Orijinal serinin ACF ve PACF grafikleri")}
+acf_cift(seri)
+r0 <- Acf(seri, lag.max = 36, plot = FALSE)$acf[, 1, 1]
+```
+
+Otokorelasyon katsayıları için kurulan hipotezler aşağıdaki gibidir:
+
+$$H_0:\ \rho_k = 0 \qquad H_1:\ \rho_k \neq 0$$
+
+Güven sınırları $\pm 2/\sqrt{n} = \pm$ `r fmt(2/sqrt(n), 2)` olarak hesaplanmıştır. Şekil `r S` incelendiğinde, ACF grafiğinde `r asan_metin(acf_asan(seri))`. ACF dalga biçiminde ilerlemekte; 6. gecikmede güçlü bir negatif ilişki (`r fmt(r0[7], 2)`), 12, 24 ve 36. gecikmelerde ise pozitif tepeler (`r fmt(r0[13], 2)`; `r fmt(r0[25], 2)`; `r fmt(r0[37], 2)`) bulunmaktadır. Mevsimsel gecikmelerdeki ilişkilerin yavaş azalması, serinin mevsimsel bileşen içerdiğini ve durağan olmadığını göstermektedir.
+
+## 2.4 Birinci Fark ve Periyodun Belirlenmesi
+
+```{r d1, fig.cap=sekil("Birinci farkı alınmış serinin ACF ve PACF grafikleri")}
+acf_cift(diff(seri))
+r1 <- Acf(diff(seri), lag.max = 36, plot = FALSE)$acf[, 1, 1]
+```
+
+Trendin etkisini gidermek için serinin birinci farkı alınmıştır. Şekil `r S` incelendiğinde, ACF grafiğinde `r asan_metin(acf_asan(diff(seri)))`; PACF grafiğinde ise `r asan_metin(acf_asan(diff(seri), kismi = TRUE))`. ACF grafiğinde en güçlü ilişkiler 12, 24 ve 36. gecikmelerde (`r fmt(r1[13], 2)`; `r fmt(r1[25], 2)`; `r fmt(r1[37], 2)`) ortaya çıkmakta ve 12 gecikmede bir tekrarlanmaktadır. Bu durum serinin periyodunun 12 olduğunu doğrulamaktadır. Mevsimsel gecikmelerdeki ilişkiler yavaş azaldığından birinci fark tek başına yeterli değildir; mevsimsel fark alınması gerekmektedir.
+
+## 2.5 Mevsimsel Fark
+
+Birinci fark serisine periyodu 12 olan mevsimsel fark işlemi uygulanmıştır.
+
+```{r d1D1, fig.cap=sekil("Birinci farkı ve mevsimsel farkı alınmış serinin ACF ve PACF grafikleri")}
+S_ds <- S + 1   # fig.cap kod çalıştıktan sonra değerlendirildiği için +1; bu şeklin numarası (Box-Jenkins bölümünde atıf için)
+ds <- diff(diff(seri), 12)
+acf_cift(ds)
+rd  <- Acf(ds,  lag.max = 12, plot = FALSE)$acf[, 1, 1]
+rpd <- Pacf(ds, lag.max = 12, plot = FALSE)$acf[, 1, 1]
+```
+
+Serinin birinci farkı ve mevsimsel farkı birlikte alındığında `r length(ds)` gözlem kalmakta, güven sınırları ±`r fmt(2/sqrt(length(ds)), 2)` olmaktadır. Şekil `r S` incelendiğinde, ACF grafiğinde `r asan_metin(acf_asan(ds))`; PACF grafiğinde ise `r asan_metin(acf_asan(ds, kismi = TRUE))`. Sınırı aşan ilişkilerin sayısı az olup yavaş azalan bir yapı kalmamıştır. Mevsimsel fark işlemiyle serideki mevsimselliğin, birinci fark işlemiyle de trendin giderildiği görülmektedir. Dolayısıyla seri, birinci fark ve mevsimsel fark alınarak durağan hâle getirilmiştir (d = 1, D = 1).
+
+# 3. Ayrıştırma Yöntemleri
+
+Bu bölümde seriye toplamsal ve çarpımsal ayrıştırma yöntemleri uygulanmıştır. Mevsimsel endeksler ile doğrusal regresyonla elde edilen saf trend bileşeni birleştirilerek serinin tahminleri hesaplanmıştır.
+
+## 3.1 Toplamsal Ayrıştırma Yöntemi
+
+Toplamsal ayrıştırma yönteminde zaman serisinin trend, mevsimsel dalgalanma ve hata bileşenlerinin toplamından oluştuğu kabul edilmektedir:
+
+$$Z_t = T_t + M_t + E_t$$
+
+### 3.1.1 Mevsimsel Endeksler ve Trend Bileşeni
+
+```{r ayr-top}
+mho      <- ma(seri, order = 12, centre = TRUE)                 # 1) merkezsel hareketli ortalama (germe sayısı = 12)
+mevsim   <- seri - mho                                          # 2) mevsim + hata
+donemort <- t(matrix(data = mevsim, nrow = 12))                 # 3) yıllar x aylar
+ort      <- colMeans(donemort, na.rm = TRUE)                    #    dönem ortalamaları
+endeks   <- ort - mean(ort)                                     # 4) mevsimsel endeks (toplam = 0)
+indeks    <- rep(endeks, length.out = n)                        # 5) endeksleri seri boyunca yaz
+trenthata <- seri - indeks                                      # 6) trend + hata
+trent     <- tslm(trenthata ~ trend)                            # 7) doğrusal trend
+ay_tahmin <- ts_yap(indeks + trent$fitted.values)
+ay_hata   <- seri - ay_tahmin
+# Alt ve üst sınırlar: trend regresyonunun tahmin sınırları + mevsimsel endeks
+tt       <- 1:n
+ay_sinir <- predict(lm(as.numeric(trenthata) ~ tt), interval = "prediction", level = 0.95)
+ay_alt   <- ts_yap(indeks + ay_sinir[, 2])
+ay_ust   <- ts_yap(indeks + ay_sinir[, 3])
+ct_tr    <- summary(trent)$coefficients
+```
+
+Mevsimsel endekslerin elde edilmesinde öncelikle periyot 12 olduğundan germe sayısı 12 olan merkezsel hareketli ortalama serisi hesaplanmıştır. Bu seride mevsimsel dalgalanma tamamen silinmiş, yalnızca trend kalmıştır; serinin ilk ve son altı ayı için merkezsel hareketli ortalama hesaplanamamaktadır. Orijinal seriden merkezsel hareketli ortalama serisi çıkarılarak hata terimini de içeren mevsimsel bileşen bulunmuştur. Bu bileşendeki hata teriminin etkisini gidermek amacıyla her ay için tüm yıllara ait değerlerin ortalaması alınmış, ardından dönem ortalamalarının toplamının sıfır olması için her birinden dönem ortalamalarının ortalaması çıkarılarak mevsimsel endeksler elde edilmiştir (Tablo `r T_no + 1`).
+
+```{r ayr-top-tablo, results='asis'}
+tablo_yaz(data.frame(aylar, fmt(ort, 4), fmt(endeks, 4)),
+          c("Ay", "Dönem ortalaması", "Mevsimsel endeks"), c(20, 30, 30),
+          "Toplamsal ayrıştırma yöntemine ait mevsimsel endeksler (milyon kişi)", c("l", "r", "r"))
+```
+
+Mevsimsel endekslere göre temmuz ayında ziyaretçi sayısı trend düzeyinin ortalama `r fmt(endeks[7], 2)` milyon üzerinde, ocak ayında ise `r fmt(abs(endeks[1]), 2)` milyon altında gerçekleşmektedir. Endekslerin toplamı sıfırdır.
+
+Orijinal seriden mevsimsel endeks serisi çıkarılarak hata terimini de içeren trend bileşeni bulunmuş, bu seriye doğrusal regresyon uygulanarak saf trend bileşeni elde edilmiştir. Trend doğrusu $T_t = a + b\,t$ biçimindedir. Regresyon katsayılarının önemliliğine ilişkin hipotezler aşağıdaki gibidir:
+
+$$H_0:\ a = 0 \qquad H_1:\ a \neq 0$$
+$$H_0:\ b = 0 \qquad H_1:\ b \neq 0$$
+
+```{r ayr-top-trend, results='asis'}
+reg_tablo(trent, "Toplamsal ayrıştırma yönteminde trend bileşeni için kurulan regresyon modelinin parametre tahminleri",
+          adlar = c("Sabit (a)", "t (b)"))
+```
+
+Tablo `r T_no` incelendiğinde, sabit terime (`r p_yaz(ct_tr[1, 4])`) ve trend katsayısına (`r p_yaz(ct_tr[2, 4])`) ait p değerleri α = 0,05 anlamlılık düzeyinden küçük olduğundan her iki hipotez için de H₀ reddedilmekte, katsayılar önemli bulunmaktadır. Elde edilen trend doğrusu ve tahmin serisi aşağıdaki gibidir:
+
+$$\hat T_t = `r fmt(ct_tr[1, 1], 4)` + `r fmt(ct_tr[2, 1], 4)`\,t \qquad \hat Z_t = \hat T_t + \hat M_t$$
+
+Trend regresyonunun belirtme katsayısı R² = `r fmt(summary(trent)$r.squared)` olup oldukça düşüktür. Doğrusal trend, 2016 yılındaki düşüşü ve sonrasındaki toparlanmayı izleyememektedir.
+
+### 3.1.2 Tahmin Serisi ile Orijinal Serinin Birlikte Grafiği
+
+Tahmin serisinin alt ve üst sınırları, trend bileşenini veren regresyon modelinin %95 tahmin sınırlarına mevsimsel endeksler eklenerek bulunmuştur.
+
+```{r ayr-top-grafik, fig.cap=sekil("Toplamsal ayrıştırma yöntemine ait orijinal seri, tahmin serisi, alt ve üst sınırlar")}
+uyum_grafik(seri, ay_tahmin, ay_alt, ay_ust)
+```
+
+Şekil `r S` incelendiğinde, tahmin serisinin mevsimsel deseni izlediği ancak 2016–2017 döneminde seriyi olduğundan yüksek, 2019 yılında ise düşük tahmin ettiği görülmektedir. 84 gözlemin `r sum(seri < ay_alt | seri > ay_ust)` tanesi alt ve üst sınırların dışında kalmaktadır.
+
+### 3.1.3 Hata Teriminin Analizi
+
+```{r ayr-top-hata, fig.cap=sekil("Toplamsal ayrıştırma yöntemine ait hata serisinin ACF ve PACF grafikleri")}
+acf_cift(ay_hata)
+```
+
+`r hata_acf_yorum(ay_hata)`
+
+Hata serisinin akgürültü olup olmadığı Box-Ljung testi ile de incelenmiştir. Test için kurulan hipotezler aşağıdaki gibidir:
+
+$$H_0:\ \rho_1 = \rho_2 = \cdots = \rho_k = 0 \ \text{(hatalar akgürültüdür)} \qquad H_1:\ \text{En az bir } \rho_j \neq 0 \ \text{(hatalar akgürültü değildir)}$$
+
+```{r ayr-top-lb, results='asis'}
+lb_ay <- lb_tablo(ay_hata, "Toplamsal ayrıştırma yöntemine ait hata serisinin Box-Ljung testi sonuçları")
+```
+
+`r lb_yorum(lb_ay)` Bu nedenle toplamsal ayrıştırma yöntemi seri için geçerli bulunmamış ve öngörü amacıyla kullanılmamıştır.
+
+## 3.2 Çarpımsal Ayrıştırma Yöntemi
+
+Çarpımsal ayrıştırma yönteminde zaman serisinin trend, mevsimsel dalgalanma ve hata bileşenlerinin çarpımından oluştuğu kabul edilmektedir:
+
+$$Z_t = T_t \times M_t \times E_t$$
+
+### 3.2.1 Mevsimsel Endeksler ve Trend Bileşeni
+
+```{r ayr-car}
+mevsim1   <- seri / mho                                         # mevsim x hata
+donemort1 <- t(matrix(data = mevsim1, nrow = 12))
+ort1      <- colMeans(donemort1, na.rm = TRUE)
+endeks1   <- ort1 / mean(ort1)                                  # mevsimsel endeks (ortalama = 1)
+indeks1    <- rep(endeks1, length.out = n)
+trenthata1 <- seri / indeks1                                    # trend x hata
+trent1     <- tslm(trenthata1 ~ trend)
+ayc_tahmin <- ts_yap(indeks1 * trent1$fitted.values)
+ayc_hata   <- seri - ayc_tahmin
+# Alt ve üst sınırlar: trend regresyonunun tahmin sınırları x mevsimsel endeks
+ayc_sinir <- predict(lm(as.numeric(trenthata1) ~ tt), interval = "prediction", level = 0.95)
+ayc_alt   <- ts_yap(indeks1 * ayc_sinir[, 2])
+ayc_ust   <- ts_yap(indeks1 * ayc_sinir[, 3])
+ct_tr1    <- summary(trent1)$coefficients
+```
+
+Orijinal seri merkezsel hareketli ortalama serisine bölünerek hata terimini de içeren mevsimsel bileşen bulunmuştur. Her ay için dönem ortalamaları hesaplanmış, ardından endekslerin ortalamasının bir olması için dönem ortalamaları kendi ortalamalarına bölünerek mevsimsel endeksler elde edilmiştir (Tablo `r T_no + 1`).
+
+```{r ayr-car-tablo, results='asis'}
+tablo_yaz(data.frame(aylar, fmt(ort1, 4), fmt(endeks1, 4)),
+          c("Ay", "Dönem ortalaması", "Mevsimsel endeks"), c(20, 30, 30),
+          "Çarpımsal ayrıştırma yöntemine ait mevsimsel endeksler", c("l", "r", "r"))
+```
+
+Temmuz ayına ait endeks `r fmt(endeks1[7])` olup bu ayda ziyaretçi sayısının trend düzeyinin yaklaşık %`r round(100 * (endeks1[7] - 1))` üzerinde gerçekleştiğini göstermektedir. Ocak ayına ait endeks ise `r fmt(endeks1[1])` olup ocak ayında ziyaretçi sayısı trend düzeyinin yaklaşık %`r round(100 * (1 - endeks1[1]))` altındadır. Endekslerin ortalaması birdir.
+
+Orijinal seri mevsimsel endeks serisine bölünerek elde edilen trend bileşenine doğrusal regresyon uygulanmıştır. Katsayıların önemliliği için toplamsal yöntemdeki hipotezler kurulmuştur (H₀: a = 0 ve H₀: b = 0).
+
+```{r ayr-car-trend, results='asis'}
+reg_tablo(trent1, "Çarpımsal ayrıştırma yönteminde trend bileşeni için kurulan regresyon modelinin parametre tahminleri",
+          adlar = c("Sabit (a)", "t (b)"))
+```
+
+Tablo `r T_no` incelendiğinde, sabit terime (`r p_yaz(ct_tr1[1, 4])`) ve trend katsayısına (`r p_yaz(ct_tr1[2, 4])`) ait p değerleri 0,05'ten küçük olduğundan H₀ hipotezleri reddedilmekte, katsayılar önemli bulunmaktadır. Elde edilen trend doğrusu ve tahmin serisi aşağıdaki gibidir:
+
+$$\hat T_t = `r fmt(ct_tr1[1, 1], 4)` + `r fmt(ct_tr1[2, 1], 4)`\,t \qquad \hat Z_t = \hat T_t \times \hat M_t$$
+
+### 3.2.2 Tahmin Serisi ile Orijinal Serinin Birlikte Grafiği
+
+Alt ve üst sınırlar, trend regresyonunun %95 tahmin sınırlarının mevsimsel endekslerle çarpılmasıyla bulunmuştur.
+
+```{r ayr-car-grafik, fig.cap=sekil("Çarpımsal ayrıştırma yöntemine ait orijinal seri, tahmin serisi, alt ve üst sınırlar")}
+uyum_grafik(seri, ayc_tahmin, ayc_alt, ayc_ust)
+```
+
+Şekil `r S` incelendiğinde, çarpımsal yöntemin mevsimsel dalgalanmanın genliğini toplamsal yöntemden daha iyi yakaladığı görülmektedir. Ancak doğrusal trend 2016 yılındaki kırılmayı izleyememekte, 84 gözlemin `r sum(seri < ayc_alt | seri > ayc_ust)` tanesi sınırların dışında kalmaktadır.
+
+### 3.2.3 Hata Teriminin Analizi
+
+```{r ayr-car-hata, fig.cap=sekil("Çarpımsal ayrıştırma yöntemine ait hata serisinin ACF ve PACF grafikleri")}
+acf_cift(ayc_hata)
+```
+
+`r hata_acf_yorum(ayc_hata)`
+
+```{r ayr-car-lb, results='asis'}
+lb_ayc <- lb_tablo(ayc_hata, "Çarpımsal ayrıştırma yöntemine ait hata serisinin Box-Ljung testi sonuçları")
+```
+
+`r lb_yorum(lb_ayc)` Bu nedenle çarpımsal ayrıştırma yöntemi de seri için geçerli bulunmamıştır.
+
+# 4. Regresyon Analizi
+
+Karesel, kübik, lojistik ve üstel regresyon modelleri yalnızca trend bileşenini açıklamakta, mevsimsel bileşeni modellememektedir. Serimizde periyodu 12 olan güçlü bir mevsimsel dalgalanma bulunduğundan bu modellerin hata serilerinde mevsimsel yapı kalacağı için söz konusu modeller uygulanmamıştır. Aynı nedenle yalnızca düzey ve eğimi güncelleyen Holt yöntemi de uygulanmamıştır. Bunun yerine trend bileşenini t terimiyle, mevsimsel bileşeni sinüs ve kosinüs terimleriyle açıklayan toplamsal ve çarpımsal mevsimsel regresyon modelleri kurulmuştur.
+
+Periyot s = 12 olduğundan terimlerde $2\pi t/12$ kullanılmıştır. Harmonikler teker teker eklenmiş, önemsiz bir katsayı bulunduğunda ekleme durdurulmuştur. Katsayıların önemliliği t testiyle incelenmiştir:
+
+$$H_0:\ \beta_k = 0 \qquad H_1:\ \beta_k \neq 0$$
+
+Tahmin serisinin alt ve üst sınırları regresyon eğrisinin %95 güven aralığıdır.
+
+## 4.1 Toplamsal Mevsimsel Regresyon Modeli
+
+```{r reg-top}
+zaman <- 1:n   # "t" adı R'daki t() fonksiyonunu gölgelemesin diye "zaman" kullanılmıştır
+y <- as.numeric(seri)
+sin1 <- sin(2*pi*zaman/12);   cos1 <- cos(2*pi*zaman/12)
+sin2 <- sin(2*pi*2*zaman/12); cos2 <- cos(2*pi*2*zaman/12)
+
+reg1  <- lm(y ~ zaman + sin1 + cos1)                  # 1. harmonik
+reg2  <- lm(y ~ zaman + sin1 + cos1 + sin2 + cos2)    # 2. harmonik
+sinir1 <- predict(reg1, interval = "confidence", level = 0.95)
+hata1  <- resid(reg1)
+c1t <- summary(reg1)$coefficients
+```
+
+### 4.1.1 Birinci Harmonik
+
+Birinci harmonik ile kurulan model aşağıdaki gibidir:
+
+$$Z_t = \beta_0 + \beta_1 t + \beta_2 \sin\frac{2\pi t}{12} + \beta_3 \cos\frac{2\pi t}{12} + \varepsilon_t$$
+
+```{r reg1-tablo, results='asis'}
+reg_tablo(reg1, "Toplamsal mevsimsel regresyon modelinin parametre tahminleri (birinci harmonik)")
+```
+
+Modelin bütün olarak önemliliğini sınamak için kurulan F testinde (H₀: β₁ = β₂ = β₃ = 0) p < 0,001 bulunmuş, H₀ hipotezi reddedilmiştir. Tablo `r T_no` incelendiğinde tüm katsayıların önemli olduğu görülmektedir. Modelin belirtme katsayısı R² = `r fmt(summary(reg1)$r.squared)` olup tahmin edilen model aşağıdaki gibidir:
+
+$$\hat Z_t = `r fmt(c1t[1, 1], 4)` + `r fmt(c1t[2, 1], 4)`\,t `r ifelse(c1t[3, 1] < 0, "-", "+")` `r fmt(abs(c1t[3, 1]), 4)`\,\sin\frac{2\pi t}{12} `r ifelse(c1t[4, 1] < 0, "-", "+")` `r fmt(abs(c1t[4, 1]), 4)`\,\cos\frac{2\pi t}{12}$$
+
+```{r reg-top-grafik, fig.cap=sekil("Toplamsal mevsimsel regresyon modeline (birinci harmonik) ait orijinal seri, tahmin serisi, alt ve üst sınırlar")}
+uyum_grafik(seri, ts_yap(fitted(reg1)), ts_yap(sinir1[, 2]), ts_yap(sinir1[, 3]))
+```
+
+Şekil `r S` incelendiğinde, modelin sabit genlikli bir mevsimsel dalga varsaydığı, bu nedenle ilk yıllarda kış aylarını, son yıllarda ise yaz aylarını yeterince yakalayamadığı görülmektedir. Ayrıca 2016 yılındaki düşüş model tarafından izlenememektedir.
+
+```{r reg-top-hata, fig.cap=sekil("Toplamsal mevsimsel regresyon modeline ait hata serisinin ACF ve PACF grafikleri")}
+acf_cift(hata1)
+```
+
+Hatalar arasında birinci dereceden ilişki olup olmadığı Durbin-Watson testiyle incelenmiştir (H₀: ρ = 0, H₁: ρ > 0). DW = `r fmt(dwtest(reg1)$statistic)` olup 2'den oldukça uzaktır ve p < 0,001 olduğundan H₀ hipotezi reddedilmektedir; hatalar arasında pozitif ilişki bulunmaktadır. `r hata_acf_yorum(hata1)`
+
+```{r reg-top-lb, results='asis'}
+lb_r1 <- lb_tablo(hata1, "Toplamsal mevsimsel regresyon modeline (birinci harmonik) ait hata serisinin Box-Ljung testi sonuçları")
+```
+
+`r lb_yorum(lb_r1)`
+
+### 4.1.2 İkinci Harmonik
+
+Modele ikinci harmoniğe ait sin(4πt/12) ve cos(4πt/12) terimleri eklenmiştir (Tablo `r T_no + 1`).
+
+```{r reg2-tablo, results='asis'}
+reg_tablo(reg2, "Toplamsal mevsimsel regresyon modelinin parametre tahminleri (ikinci harmonik)")
+```
+
+Tablo `r T_no` incelendiğinde sin(4πt/12) teriminin önemli (p = `r fmt(summary(reg2)$coefficients["sin2", 4])`), cos(4πt/12) teriminin ise önemsiz (p = `r fmt(summary(reg2)$coefficients["cos2", 4])`) olduğu görülmektedir. Önemsiz katsayı bulunduğundan ikinci harmonik modele eklenmemiş, birinci harmonikli model korunmuştur. Birinci harmonikli modelin hata serisi akgürültü olmadığından toplamsal mevsimsel regresyon modeli seri için geçerli bulunmamıştır.
+
+## 4.2 Çarpımsal Mevsimsel Regresyon Modeli
+
+```{r reg-car}
+s1 <- zaman*sin1; c1 <- zaman*cos1; s2 <- zaman*sin2; c2 <- zaman*cos2
+reg3 <- lm(y ~ zaman + s1 + c1)                       # 1. harmonik
+reg4 <- lm(y ~ zaman + s1 + c1 + s2 + c2)             # 2. harmonik
+sinir3 <- predict(reg3, interval = "confidence", level = 0.95)
+hata3  <- resid(reg3)
+c3t <- summary(reg3)$coefficients
+```
+
+Çarpımsal modelde mevsimsel terimler t ile çarpılarak mevsimsel dalgalanmanın genliğinin zamanla değişebilmesi sağlanmıştır.
+
+### 4.2.1 Birinci Harmonik
+
+$$Z_t = \beta_0 + \beta_1 t + \beta_2\, t\sin\frac{2\pi t}{12} + \beta_3\, t\cos\frac{2\pi t}{12} + \varepsilon_t$$
+
+```{r reg3-tablo, results='asis'}
+reg_tablo(reg3, "Çarpımsal mevsimsel regresyon modelinin parametre tahminleri (birinci harmonik)")
+```
+
+F testinde p < 0,001 bulunmuş, model önemli çıkmıştır. Tablo `r T_no` incelendiğinde tüm katsayıların önemli olduğu görülmektedir. Modelin belirtme katsayısı R² = `r fmt(summary(reg3)$r.squared)` olup tahmin edilen model aşağıdaki gibidir:
+
+$$\hat Z_t = `r fmt(c3t[1, 1], 4)` + `r fmt(c3t[2, 1], 4)`\,t `r ifelse(c3t[3, 1] < 0, "-", "+")` `r fmt(abs(c3t[3, 1]), 4)`\,t\sin\frac{2\pi t}{12} `r ifelse(c3t[4, 1] < 0, "-", "+")` `r fmt(abs(c3t[4, 1]), 4)`\,t\cos\frac{2\pi t}{12}$$
+
+```{r reg-car-grafik, fig.cap=sekil("Çarpımsal mevsimsel regresyon modeline (birinci harmonik) ait orijinal seri, tahmin serisi, alt ve üst sınırlar")}
+uyum_grafik(seri, ts_yap(fitted(reg3)), ts_yap(sinir3[, 2]), ts_yap(sinir3[, 3]))
+```
+
+Şekil `r S` incelendiğinde, t küçükken t·sin ve t·cos terimlerinin sıfıra yakın olması nedeniyle ilk yıllarda mevsimsel dalganın genliğinin çok küçük kaldığı görülmektedir. Bu durum modelin belirtme katsayısının toplamsal modelden düşük olmasına yol açmaktadır.
+
+```{r reg-car-hata, fig.cap=sekil("Çarpımsal mevsimsel regresyon modeline ait hata serisinin ACF ve PACF grafikleri")}
+acf_cift(hata3)
+```
+
+Durbin-Watson test istatistiği DW = `r fmt(dwtest(reg3)$statistic)` ve p < 0,001 olduğundan H₀: ρ = 0 hipotezi reddedilmekte, hatalar arasında pozitif ilişki bulunmaktadır. `r hata_acf_yorum(hata3)`
+
+```{r reg-car-lb, results='asis'}
+lb_r3 <- lb_tablo(hata3, "Çarpımsal mevsimsel regresyon modeline (birinci harmonik) ait hata serisinin Box-Ljung testi sonuçları")
+```
+
+`r lb_yorum(lb_r3)`
+
+### 4.2.2 İkinci Harmonik
+
+```{r reg4-tablo, results='asis'}
+reg_tablo(reg4, "Çarpımsal mevsimsel regresyon modelinin parametre tahminleri (ikinci harmonik)")
+```
+
+Tablo `r T_no` incelendiğinde ikinci harmoniğe ait t·sin(4πt/12) (p = `r fmt(summary(reg4)$coefficients["s2", 4])`) ve t·cos(4πt/12) (p = `r fmt(summary(reg4)$coefficients["c2", 4])`) terimlerinin önemsiz olduğu görülmektedir. Bu nedenle ikinci harmonik modele eklenmemiş, birinci harmonikli model korunmuştur. Birinci harmonikli modelin hata serisi akgürültü olmadığından çarpımsal mevsimsel regresyon modeli de seri için geçerli bulunmamıştır.
+
+# 5. Üstel Düzleştirme Yöntemi
+
+## 5.1 Winters Üstel Düzleştirme Yöntemi
+
+Winters yöntemi düzey (α), eğim (γ) ve mevsim (δ) bileşenlerini her dönemde güncellediği için sabit katsayılı modellerden farklı olarak serideki kırılmalara uyum sağlayabilmektedir. Modeller kurulurken sönümlü trend seçeneği kapatılmıştır (damped = FALSE). Alt ve üst sınırlar, modelin hata standart sapmasıyla (σ) hesaplanan yaklaşık %95 sınırlardır.
+
+### 5.1.1 Toplamsal Winters Yöntemi
+
+```{r w-top}
+W_top <- ets(seri, model = "AAA", damped = FALSE)
+# Not: R'daki alpha, beta, gamma sırasıyla metindeki α (düzey), γ (eğim), δ (mevsim) katsayılarıdır
+sig_top <- sqrt(W_top$sigma2)
+wt_alt  <- fitted(W_top) - qnorm(0.975) * sig_top
+wt_ust  <- fitted(W_top) + qnorm(0.975) * sig_top
+```
+
+Toplamsal Winters yönteminin denklemleri aşağıdaki gibidir:
+
+$$L_t = \alpha (Z_t - S_{t-12}) + (1-\alpha)(L_{t-1} + b_{t-1})$$
+$$b_t = \gamma (L_t - L_{t-1}) + (1-\gamma)\, b_{t-1}$$
+$$S_t = \delta (Z_t - L_t) + (1-\delta)\, S_{t-12}$$
+$$\hat Z_{t+h} = L_t + h\, b_t + S_{t+h-12}$$
+
+```{r w-top-tablo, results='asis'}
+tablo_yaz(data.frame(c("α (düzey)", "γ (eğim)", "δ (mevsim)", "L₀ (başlangıç düzeyi)", "b₀ (başlangıç eğimi)", "AIC"),
+                     c(fmt(W_top$par[c("alpha", "beta", "gamma", "l", "b")], 4), fmt(W_top$aic, 2))),
+          c("Parametre", "Değer"), c(40, 24), "Toplamsal Winters yöntemine ait parametre tahminleri", c("l", "r"))
+```
+
+Tablo `r T_no` incelendiğinde α = `r fmt(W_top$par["alpha"])` değerinin bire yakın olması düzeyin çok hızlı güncellendiğini, γ = `r fmt(W_top$par["beta"])` değerinin sıfıra yakın olması eğimin neredeyse sabit kaldığını, δ = `r fmt(W_top$par["gamma"])` değeri ise mevsimsel desenin yavaş değiştiğini göstermektedir.
+
+```{r w-top-grafik, fig.cap=sekil("Toplamsal Winters yöntemine ait orijinal seri, tahmin serisi, alt ve üst sınırlar")}
+uyum_grafik(seri, fitted(W_top), wt_alt, wt_ust)
+```
+
+Şekil `r S` incelendiğinde, tahmin serisinin orijinal seriyi yakından izlediği, 2016 yılındaki düşüşe de kısa sürede uyum sağladığı görülmektedir. 84 gözlemin `r sum(seri < wt_alt | seri > wt_ust)` tanesi sınırların dışında kalmaktadır.
+
+```{r w-top-hata, fig.cap=sekil("Toplamsal Winters yöntemine ait hata serisinin ACF ve PACF grafikleri")}
+acf_cift(residuals(W_top))
+```
+
+`r hata_acf_yorum(residuals(W_top))`
+
+```{r w-top-lb, results='asis'}
+lb_wt <- lb_tablo(residuals(W_top), "Toplamsal Winters yöntemine ait hata serisinin Box-Ljung testi sonuçları")
+```
+
+`r lb_yorum(lb_wt)` `r if (all(lb_wt$p > 0.05)) 'Bu nedenle toplamsal Winters yöntemi seri için geçerli bulunmuştur.' else 'Hatalar arasında ilişki kalması, toplamsal yapının büyüyen mevsimsel genliği izleyememesinden kaynaklanmaktadır. Bu nedenle toplamsal Winters yöntemi seri için geçerli bulunmamıştır.'`
+
+### 5.1.2 Çarpımsal Winters Yöntemi
+
+```{r w-car}
+W_car <- ets(seri, model = "MAM", damped = FALSE)
+sig_car <- sqrt(W_car$sigma2)
+# Çarpımsal hata: Z_t = tahmin * (1 + e_t)
+wc_alt  <- fitted(W_car) * (1 - qnorm(0.975) * sig_car)
+wc_ust  <- fitted(W_car) * (1 + qnorm(0.975) * sig_car)
+```
+
+Çarpımsal Winters yönteminde mevsimsel bileşenle birlikte hata terimi de çarpımsal olarak modele girmektedir:
+
+$$Z_t = (L_{t-1} + b_{t-1})\, S_{t-12}\, (1 + \varepsilon_t)$$
+
+Yöntemin güncelleme denklemleri aşağıdaki gibidir:
+
+$$L_t = \alpha \frac{Z_t}{S_{t-12}} + (1-\alpha)(L_{t-1} + b_{t-1})$$
+$$b_t = \gamma (L_t - L_{t-1}) + (1-\gamma)\, b_{t-1}$$
+$$S_t = \delta \frac{Z_t}{L_t} + (1-\delta)\, S_{t-12}$$
+$$\hat Z_{t+h} = (L_t + h\, b_t)\, S_{t+h-12}$$
+
+```{r w-car-tablo, results='asis'}
+tablo_yaz(data.frame(c("α (düzey)", "γ (eğim)", "δ (mevsim)", "L₀ (başlangıç düzeyi)", "b₀ (başlangıç eğimi)", "AIC"),
+                     c(fmt(W_car$par[c("alpha", "beta", "gamma", "l", "b")], 4), fmt(W_car$aic, 2))),
+          c("Parametre", "Değer"), c(40, 24), "Çarpımsal Winters yöntemine ait parametre tahminleri", c("l", "r"))
+```
+
+Tablo `r T_no` incelendiğinde α = `r fmt(W_car$par["alpha"])` olup düzey hızlı güncellenmekte, γ ve δ değerlerinin sıfıra yakın olması ise eğimin ve mevsim çarpanlarının dönem boyunca neredeyse sabit kaldığını göstermektedir. Çarpımsal Winters yönteminin AIC değeri (`r fmt(W_car$aic, 2)`), toplamsal Winters yönteminin AIC değerinden (`r fmt(W_top$aic, 2)`) oldukça küçüktür. Bu sonuç, grafikte gözlenen çarpımsal yapıyı desteklemektedir.
+
+```{r w-car-grafik, fig.cap=sekil("Çarpımsal Winters yöntemine ait orijinal seri, tahmin serisi, alt ve üst sınırlar")}
+uyum_grafik(seri, fitted(W_car), wc_alt, wc_ust)
+```
+
+Şekil `r S` incelendiğinde, tahmin serisinin mevsimsel dalgalanmayı ve genliğin serinin düzeyiyle birlikte büyümesini başarıyla izlediği görülmektedir. 84 gözlemin `r sum(seri < wc_alt | seri > wc_ust)` tanesi sınırların dışında kalmaktadır.
+
+```{r w-car-hata, fig.cap=sekil("Çarpımsal Winters yöntemine ait hata serisinin ACF ve PACF grafikleri")}
+acf_cift(residuals(W_car))
+```
+
+Çarpımsal Winters yönteminde hata serisi, yukarıdaki model denklemine uygun olarak göreli hatalardan oluşmaktadır: $e_t = (Z_t - \hat Z_t)/\hat Z_t$. `r hata_acf_yorum(residuals(W_car))`
+
+```{r w-car-lb, results='asis'}
+lb_wc <- lb_tablo(residuals(W_car), "Çarpımsal Winters yöntemine ait hata serisinin Box-Ljung testi sonuçları")
+```
+
+`r lb_yorum(lb_wc)` Bu nedenle çarpımsal Winters yöntemi seri için geçerli bulunmuştur.
+
+# 6. Box-Jenkins Modelleri
+
+Durağanlaştırma aşamasında serinin birinci farkı ve mevsimsel farkı alındığından (d = 1, D = 1) mevsimsel ARIMA(p,1,q)(P,1,Q)₁₂ modelleri denenmiştir:
+
+$$\phi_p(B)\,\Phi_P(B^{12})\,(1-B)(1-B^{12}) Z_t = \theta_q(B)\,\Theta_Q(B^{12})\,a_t$$
+
+Burada B geri kaydırma işlemcisidir ($B Z_t = Z_{t-1}$). Hem normal hem mevsimsel fark alındığından modellere sabit terim eklenmemiştir.
+
+Aday modeller, birinci farkı ve mevsimsel farkı alınmış serinin ACF ve PACF grafiklerine (Şekil `r S_ds`) göre belirlenmiştir. ACF grafiğinde 1. ve 2. gecikmelerde (`r fmt(rd[2], 2)`; `r fmt(rd[3], 2)`) güven sınırlarına yakın ya da sınırı aşan ilişkiler bulunması MA(1) ve MA(2), PACF grafiğinde 1. ve 3. gecikmelerdeki önemli ilişkiler (`r fmt(rpd[1], 2)`; `r fmt(rpd[3], 2)`) ise AR(1) ve AR(3) modellerine işaret etmektedir. 12. gecikmede ACF (`r fmt(rd[13], 2)`) ve PACF (`r fmt(rpd[12], 2)`) değerleri güven sınırları içinde kaldığından mevsimsel terimlere güçlü bir işaret bulunmamakla birlikte, mevsimsel AR ve MA terimli modeller de denenmiştir.
+
+Her modelde katsayıların önemliliği z testiyle incelenmiştir:
+
+$$H_0:\ \phi_i = 0 \qquad H_1:\ \phi_i \neq 0 \qquad z = \frac{\hat\phi_i}{SH(\hat\phi_i)}$$
+
+Uygun modeller arasından seçim BIC ölçütüne göre yapılmıştır. Bir modelin uygun kabul edilmesi için tüm katsayılarının önemli olması ve hata serisinin Box-Ljung testine göre tüm gecikmelerde akgürültü olması gerekmektedir. Box-Ljung testinde H₀: ρ₁ = ⋯ = ρₖ = 0 (hatalar akgürültüdür), H₁: en az bir ρⱼ ≠ 0 (hatalar akgürültü değildir) hipotezleri sınanmış; serbestlik derecesi modelde tahmin edilen parametre sayısı (k) kadar azaltılmıştır. Bu nedenle ARIMA modellerinde test k + 1. gecikmeden başlatılmıştır.
+
+## 6.1 Aday Modellerin Denenmesi
+
+```{r sarima-aday}
+aday_tanim <- list(
+  MA    = list(c(0,1,1, 0,1,0), c(0,1,1, 0,1,1), c(0,1,1, 1,1,0), c(0,1,2, 0,1,0)),
+  AR    = list(c(1,1,0, 0,1,0), c(2,1,0, 0,1,0), c(3,1,0, 0,1,0), c(4,1,0, 0,1,0),
+               c(1,1,0, 1,1,0), c(3,1,0, 0,1,1), c(3,1,0, 1,1,0)),
+  Karma = list(c(1,1,1, 0,1,0), c(1,1,1, 0,1,1), c(2,1,1, 0,1,0), c(3,1,1, 0,1,0)))
+dir.create("sekiller", showWarnings = FALSE)
+model_adi <- function(o) paste0("ARIMA(", paste(o[1:3], collapse = ","), ")(", paste(o[4:6], collapse = ","), ")₁₂")
+sarima <- list()
+for (g in names(aday_tanim)) for (o in aday_tanim[[g]]) {
+  m  <- Arima(seri, order = o[1:3], seasonal = o[4:6])
+  ct <- coeftest(m); k <- length(coef(m))
+  lb <- lb_hesap(residuals(m), fitdf = k)
+  sarima[[model_adi(o)]] <- list(grup = g, model = m, ct = ct, k = k, lb = lb,
+                                 onemli = all(ct[, 4] < 0.05), akgurultu = all(lb$p > 0.05))
+}
+# Uygun modeller (tüm katsayılar önemli ve hatalar akgürültü)
+uygun <- names(sarima)[sapply(sarima, function(s) s$onemli && s$akgurultu)]
+uygun_hko <- sapply(uygun, function(a) HKO(residuals(sarima[[a]]$model), sarima[[a]]$k))
+uygun_bic <- sapply(uygun, function(a) sarima[[a]]$model$bic)
+sec_ad <- names(which.min(uygun_bic))   # uygun modeller arasından BIC değeri en küçük olan seçilir
+m_sec  <- sarima[[sec_ad]]$model
+```
+
+```{r sarima-blok-fonk}
+# Her aday model için parametre tablosu, Box-Ljung tablosu ve karar
+sarima_blok <- function(a, no) {
+  s <- sarima[[a]]
+  cat("\n### ", no, " ", a, " Modeli\n\n", sep = "")
+  tablo_yaz(data.frame(terim_ad(rownames(s$ct)), fmt(s$ct[, 1], 4), fmt(s$ct[, 2], 4), fmt(s$ct[, 3], 2),
+                       fmt_p(s$ct[, 4]), ifelse(s$ct[, 4] < 0.05, "Önemli", "Önemsiz")),
+            c("Katsayı", "Tahmin", "Std. hata", "z", "p değeri", "Sonuç"),
+            c(20, 20, 20, 16, 20, 20), paste0(a, " modelinin parametre tahminleri"),
+            c("l", "r", "r", "r", "r", "l"))
+  cat("Tablo ", T_no, " incelendiğinde tüm katsayılara ait p değerleri 0,05'ten küçük olduğundan H₀ hipotezi reddedilmekte, ",
+      "tüm katsayılar önemli bulunmaktadır (AIC = ", fmt(s$model$aic, 2), ", BIC = ", fmt(s$model$bic, 2), "). Modelin hata teriminin akgürültü olup olmadığı ACF ve PACF grafikleri ile Box-Ljung testi kullanılarak incelenmiştir.\n\n", sep = "")
+  # Hata ACF/PACF grafiği: dosyaya çizilip Word'e şekil olarak eklenir
+  dosya <- file.path("sekiller", paste0("arima_hata_", gsub("[^0-9]", "", a), ".png"))
+  png(dosya, width = 8, height = 3.6, units = "in", res = 150)
+  acf_cift(residuals(s$model)); dev.off()
+  cat("![", sekil(paste0(a, " modeline ait hata serisinin ACF ve PACF grafikleri")), "](", dosya, "){width=6.5in}\n\n", sep = "")
+  sarima[[a]]$sekil_no <<- S
+  cat("Şekil ", S, " incelendiğinde; ", sub("^Hata serisinin ACF", "hata serisinin ACF", hata_acf_yorum(residuals(s$model))), "\n\n", sep = "")
+  g <- lb_goster(s$lb)
+  tablo_yaz(data.frame(g$Gecikme, fmt(g$Q, 2), g$sd, fmt_p(g$p)),
+            c("Gecikme (k)", "Q değeri", "Serbestlik derecesi", "p değeri"), c(24, 24, 30, 24),
+            paste0(a, " modeline ait hata serisinin Box-Ljung testi sonuçları"), rep("c", 4))
+  cat(lb_yorum(s$lb), " Tüm katsayıları önemli ve hata serisi akgürültü olduğundan model uygundur.\n\n", sep = "")
+}
+```
+
+Denenen `r length(sarima)` model; hareketli ortalama (MA), otoregresif (AR) ve karma yapılarına göre gruplanarak aşağıda özetlenmiştir (Tablo `r T_no + 1`). MA modelleri ACF grafiğinin 1. ve 2. gecikmelerdeki ilişkilerine, AR modelleri PACF grafiğinin 1. ve 3. gecikmelerdeki ilişkilerine, karma modeller ise iki yapının birlikte bulunma olasılığına dayanılarak belirlenmiştir. Mevsimsel AR ve MA terimleri, mevsimsel gecikmelerde anlamlı ilişki bulunmasa da kontrol amacıyla denenmiştir.
+
+```{r sarima-ozet, results='asis'}
+ozet <- do.call(rbind, lapply(names(sarima), function(a) {
+  s <- sarima[[a]]
+  onemsiz <- terim_ad(rownames(s$ct)[s$ct[, 4] >= 0.05])
+  data.frame(s$grup, a, fmt(s$model$aic, 2), fmt(s$model$bic, 2),
+             ifelse(length(onemsiz) == 0, "Yok", paste(onemsiz, collapse = ", ")),
+             ifelse(s$onemli, ifelse(s$akgurultu, "Evet", "Hayır"), "–"),
+             ifelse(s$onemli && s$akgurultu, fmt(HKO(residuals(s$model), s$k), 4), "–"),
+             ifelse(s$onemli && s$akgurultu, "Uygun", "Uygun değil"))
+}))
+tablo_yaz(ozet, c("Grup", "Model", "AIC", "BIC", "Önemsiz katsayılar", "Hatalar akgürültü", "HKO", "Karar"),
+          c(12, 34, 14, 14, 26, 22, 14, 20), "Denenen mevsimsel ARIMA modellerinin özeti (z testi ve Box-Ljung testi, α = 0,05)",
+          c("l", "l", "r", "r", "l", "c", "r", "l"))
+onemli_modeller <- names(sarima)[sapply(sarima, `[[`, "onemli")]
+oto <- auto.arima(seri, ic = "bic")   # BIC ölçütüyle otomatik model seçimi (karşılaştırma için)
+```
+
+Tablo `r T_no` incelendiğinde, `r length(sarima) - length(onemli_modeller)` modelde en az bir katsayının p değeri 0,05'ten büyük olduğundan H₀ hipotezi reddedilememekte, bu katsayılar önemsiz bulunmaktadır; bu modeller uygun değildir. Özellikle mevsimsel AR ve MA terimleri (Φ₁, Θ₁) eklendiği tüm modellerde önemsiz çıkmıştır. Bu sonuç, durağan serinin 12. gecikmesinde anlamlı ilişki bulunmamasıyla tutarlıdır. Tüm katsayıları önemli olan `r length(onemli_modeller)` modelden `r paste(setdiff(onemli_modeller, uygun), collapse = ", ")` modelinin hata serisi Box-Ljung testine göre akgürültü olmadığından bu model de uygun değildir. Tüm katsayıları önemli ve hata serisi akgürültü olan `r length(uygun)` model (`r paste(uygun, collapse = ", ")`) aşağıda ayrıntılı olarak incelenmiştir.
+
+## 6.2 Uygun Modeller
+
+```{r sarima-detay, results='asis'}
+for (i in seq_along(uygun)) sarima_blok(uygun[i], paste0("6.2.", i))
+```
+
+## 6.3 Seçilen Model
+
+Uygun modeller Bayes bilgi ölçütü (BIC) ile karşılaştırılmıştır. BIC, modelin uyumunu parametre sayısı ve gözlem sayısıyla cezalandırarak değerlendirir; değeri küçük olan model tercih edilir. Uygun modellerin BIC değerleri `r paste0(names(uygun_bic), " için ", fmt(uygun_bic, 2), collapse = "; ")` olup BIC değeri en küçük olan **`r sec_ad`** modeli seçilmiştir. Otomatik model seçimi yapan auto.arima fonksiyonu da BIC ölçütüne göre `r as.character(oto)` modelini belirlemiştir.
+
+### 6.3.1 Tahmin Serisi ile Orijinal Serinin Birlikte Grafiği
+
+```{r sarima-grafik, fig.cap=sekil(paste0(sec_ad, " modeline ait orijinal seri, tahmin serisi, alt ve üst sınırlar"))}
+sig_s <- sqrt(m_sec$sigma2)
+s_alt <- fitted(m_sec) - qnorm(0.975) * sig_s
+s_ust <- fitted(m_sec) + qnorm(0.975) * sig_s
+uyum_grafik(seri, fitted(m_sec), s_alt, s_ust)
+```
+
+Şekil `r S` incelendiğinde, tahmin serisinin orijinal seriyle uyumlu olduğu görülmektedir. 84 gözlemin `r sum(seri < s_alt | seri > s_ust)` tanesi sınırların dışında kalmaktadır.
+
+Seçilen modelin hata serisine ait ACF ve PACF grafikleri (Şekil `r sarima[[sec_ad]]$sekil_no`) ile Box-Ljung testi sonuçları 6.2 bölümünde verilmiştir.
+
+### 6.3.2 Öngörü
+
+Box-Jenkins yöntemiyle seçilen `r sec_ad` modeline ait 2020 öngörüleri, 8. bölümde seçilen yöntemin öngörüleriyle birlikte karşılaştırma amacıyla verilmiştir.
+
+# 7. Yöntemlerin Karşılaştırılması
+
+```{r karsilastirma, results='asis'}
+# k: tahmin edilen parametre sayısı
+#  - ayrıştırma: 2 trend katsayısı + 11 serbest mevsimsel endeks = 13
+#  - Winters: 3 düzleştirme katsayısı + 13 başlangıç değeri = 16
+# HKO gözlem - tahmin farkıyla (Winters için "response" hatalar) hesaplanır
+yontemler <- list(
+  list("Ayrıştırma – Toplamsal",           ay_hata,          ay_hata,                              13, 0),
+  list("Ayrıştırma – Çarpımsal",           ayc_hata,         ayc_hata,                             13, 0),
+  list("Regresyon – Toplamsal (1. harmonik)", hata1,         hata1,                                4,  0),
+  list("Regresyon – Çarpımsal (1. harmonik)", hata3,         hata3,                                4,  0),
+  list("Winters – Toplamsal",              residuals(W_top), residuals(W_top, type = "response"),  length(W_top$par), 0),
+  list("Winters – Çarpımsal",              residuals(W_car), residuals(W_car, type = "response"),  length(W_car$par), 0))
+for (a in uygun) yontemler[[length(yontemler) + 1]] <-
+  list(paste0("Box-Jenkins – ", a), residuals(sarima[[a]]$model), residuals(sarima[[a]]$model), sarima[[a]]$k, sarima[[a]]$k)
+kars <- do.call(rbind, lapply(yontemler, function(m) {
+  lb <- lb_hesap(m[[2]], fitdf = m[[5]])
+  data.frame(Yontem = m[[1]], k = m[[4]], HKO_say = HKO(m[[3]], m[[4]]),
+             pmin = min(lb$p), Gecerli = all(lb$p > 0.05))
+}))
+kars <- kars[order(!kars$Gecerli, kars$HKO_say), ]
+en_iyi <- kars$Yontem[1]
+en_iyi_ad <- if (grepl("^Winters", en_iyi)) paste(tolower(sub("Winters – ", "", en_iyi)), "Winters") else en_iyi
+kars$Sonuc <- ifelse(kars$Gecerli, "Geçerli", "Geçerli değil")
+kars$Sonuc[1] <- "Geçerli – seçildi"
+tablo_yaz(data.frame(kars$Yontem, kars$k, ifelse(kars$Gecerli, fmt(kars$HKO_say, 4), "–"), fmt_p(kars$pmin), kars$Sonuc),
+          c("Yöntem", "k", "HKO", "En küçük Box-Ljung p değeri", "Sonuç"),
+          c(50, 10, 18, 30, 28),
+          "Yöntemlerin karşılaştırılması (k: parametre sayısı; Box-Ljung testi 24. gecikmeye kadar)",
+          c("l", "c", "r", "r", "l"))
+```
+
+Tablo `r T_no` incelendiğinde, ayrıştırma yöntemlerinin`r if (all(lb_wt$p > 0.05)) ' ve mevsimsel regresyon modellerinin' else ', mevsimsel regresyon modellerinin ve toplamsal Winters yönteminin'` hata serilerinin akgürültü olmadığı görülmektedir. Ayrıştırma ve regresyon yöntemleri tüm seri boyunca aynı trendi varsayan sabit katsayılı yöntemler olduğundan 2016 yılındaki kırılmayı ve sonrasındaki toparlanmayı açıklayamamaktadır.`r if (!all(lb_wt$p > 0.05)) ' Toplamsal Winters yöntemi ise büyüyen mevsimsel genliği izleyememektedir.'`
+
+Hata serisi akgürültü olan yöntemler`r if (all(lb_wt$p > 0.05)) ' toplamsal ve' else ''` çarpımsal Winters yöntemi ile Box-Jenkins yöntemindeki uygun modellerdir. Bu yöntemlerin ortak özelliği, serinin son değerlerine göre kendini güncellemesidir. Hata serisi akgürültü olan yöntemler arasında HKO değeri en küçük olan **`r en_iyi_ad`** yöntemi (HKO = `r fmt(kars$HKO_say[1], 4)`) seri için en uygun yöntem olarak seçilmiştir. HKO hesabında her yöntemde tahmin edilen parametre sayısı dikkate alınmıştır. Çarpımsal Winters yönteminin toplamsal Winters yönteminden daha iyi sonuç vermesi, serinin düzeyi arttıkça mevsimsel dalgalanmanın genliğinin de büyüdüğünü doğrulamaktadır.
+
+# 8. Seçilen Yöntemle Öngörü
+
+```{r ongoru}
+ongoru   <- forecast(W_car, h = 12)
+ongoru_s <- forecast(m_sec, h = 12)
+```
+
+Seçilen çarpımsal Winters yöntemiyle 2020 yılının her ayı için öngörüler ve %80, %95 öngörü aralıkları hesaplanmıştır. Karşılaştırma amacıyla `r sec_ad` modelinin öngörüleri de verilmiştir (Tablo `r T_no + 1`).
+
+```{r ongoru-tablo, results='asis'}
+karsi <- data.frame(Ay = paste(aylar, 2020),
+                    Ongoru = fmt(ongoru$mean, 3),
+                    Alt80 = fmt(ongoru$lower[, 1], 3), Ust80 = fmt(ongoru$upper[, 1], 3),
+                    Alt95 = fmt(ongoru$lower[, 2], 3), Ust95 = fmt(ongoru$upper[, 2], 3),
+                    SARIMA = fmt(ongoru_s$mean, 3))
+tablo_yaz(karsi, c("Ay", "Öngörü (Winters)", "%80 alt", "%80 üst", "%95 alt", "%95 üst", "ARIMA öngörüsü"),
+          c(34, 26, 20, 20, 20, 20, 28),
+          "Çarpımsal Winters yöntemiyle 2020 öngörüleri ve öngörü aralıkları (milyon kişi)",
+          c("l", rep("r", 6)))
+```
+
+```{r uyum-grafigi, fig.height=4.8, fig.cap=sekil("Çarpımsal Winters yöntemine ait orijinal seri, tahmin serisi, alt ve üst sınırlar ile 2020 öngörüleri")}
+plot(seri, xlim = c(2013, 2021), ylim = c(0, 9.5), col = 4, lwd = 2,
+     xlab = "Zaman", ylab = "Milyon kişi")
+zaman_f <- as.numeric(time(ongoru$mean))
+polygon(c(zaman_f, rev(zaman_f)), c(ongoru$lower[, 2], rev(ongoru$upper[, 2])),
+        col = adjustcolor("orange", 0.25), border = NA)
+polygon(c(zaman_f, rev(zaman_f)), c(ongoru$lower[, 1], rev(ongoru$upper[, 1])),
+        col = adjustcolor("orange", 0.45), border = NA)
+lines(wc_alt, col = 3, lty = 3, lwd = 1.5)
+lines(wc_ust, col = 6, lty = 3, lwd = 1.5)
+lines(ongoru$lower[, 2], col = 3, lty = 3, lwd = 1.5)
+lines(ongoru$upper[, 2], col = 6, lty = 3, lwd = 1.5)
+lines(fitted(W_car), col = 2, lty = 2, lwd = 2)
+lines(ongoru$mean, col = 2, lwd = 2)
+lines(seri, col = 4, lwd = 2)
+abline(v = 2020, lty = 3, col = "grey30")
+legend("topleft", c("Orijinal seri", "Tahmin serisi", "2020 öngörüsü", "Alt sınır (%95)",
+                    "Üst sınır (%95)", "%80 öngörü aralığı", "%95 öngörü aralığı"),
+       col = c(4, 2, 2, 3, 6, adjustcolor("orange", 0.45), adjustcolor("orange", 0.25)),
+       lty = c(1, 2, 1, 3, 3, NA, NA), lwd = c(2, 2, 2, 1.5, 1.5, NA, NA),
+       pch = c(NA, NA, NA, NA, NA, 15, 15), pt.cex = 2, cex = 0.7, bg = "white")
+```
+
+Tablo `r T_no` ve Şekil `r S` incelendiğinde, 2020 yılında ziyaretçi sayısının en yüksek düzeye temmuz ayında yaklaşık `r fmt(ongoru$mean[7], 2)` milyon kişiyle (%95 öngörü aralığı: `r fmt(ongoru$lower[7, 2], 2)` – `r fmt(ongoru$upper[7, 2], 2)` milyon), en düşük düzeye ise ocak ayında yaklaşık `r fmt(ongoru$mean[1], 2)` milyon kişiyle ulaşması beklenmektedir. Öngörüler serinin mevsimsel yapısını korumakta ve artan trendin sürdüğünü göstermektedir. Öngörü ufku uzadıkça belirsizlik arttığından öngörü aralıkları ileriki aylarda genişlemektedir. Box-Jenkins modelinin öngörüleri de benzer bir seyir izlemektedir.
+
+Bununla birlikte öngörüler, 2013–2019 dönemindeki yapının aynen süreceği varsayımına dayanmaktadır. 2020 yılında COVID-19 salgınının turizmde yol açtığı ani düşüş gibi geçmiş veride örneği bulunmayan yapısal kırılmalar, modelin öngörebileceği durumlar değildir.
+
+# 9. Sonuç
+
+Bu çalışmada Türkiye'ye gelen aylık yabancı ziyaretçi sayısı serisinin Ocak 2013 – Aralık 2019 dönemine ait 84 gözlemi incelenmiştir. Zaman serisi grafiği ile ACF ve PACF grafikleri, seride artan yönlü bir trend ve periyodu 12 olan güçlü bir mevsimsel dalgalanma bulunduğunu göstermiştir. Mevsimsel dalgalanmanın genliği serinin düzeyiyle birlikte büyüdüğünden seri çarpımsal yapıya daha uygundur. Bu nedenle seriye trend ve mevsimselliği birlikte modelleyebilen yöntemler uygulanmıştır.
+
+Toplamsal ve çarpımsal ayrıştırma yöntemleri ile toplamsal ve çarpımsal mevsimsel regresyon modellerinde hata serileri akgürültü olmadığından bu yöntemler geçerli bulunmamıştır. Sabit katsayılı olan bu yöntemler 2016 yılındaki kırılmayı açıklayamamıştır. `r if (all(lb_wt$p > 0.05)) 'Toplamsal Winters yönteminde ise hata serisi akgürültü bulunmuş, yöntem geçerli yöntemler arasında karşılaştırılmıştır.' else 'Toplamsal Winters yönteminde de hata serisinde ilişki kaldığından yöntem seri için uygun bulunmamıştır.'`
+
+Box-Jenkins yönteminde serinin birinci farkı ve mevsimsel farkı alınarak durağanlaştırılmış, hareketli ortalama, otoregresif ve karma yapılara dayanan `r length(sarima)` mevsimsel ARIMA modeli denenmiştir. Bu modeller arasında katsayılarının tümü önemli ve hata serisi akgürültü olan modeller `r paste(uygun, collapse = ", ")` olmuş, bunlardan BIC değeri en küçük olan `r sec_ad` modeli seçilmiştir.
+
+Hata serisi akgürültü olan yöntemler HKO ile karşılaştırıldığında, en küçük HKO değerine sahip `r en_iyi_ad` yöntemi seri için en uygun yöntem olarak belirlenmiştir. Seçilen yönteme göre 2020 yılında ziyaretçi sayısının en düşük düzeyde ocak ayında (`r fmt(ongoru$mean[1], 2)` milyon), en yüksek düzeyde ise temmuz ayında (`r fmt(ongoru$mean[7], 2)` milyon) gerçekleşmesi beklenmektedir. Ancak öngörüler geçmiş dönemdeki yapının değişmeyeceği varsayımına dayandığından, 2020 yılında yaşanan COVID-19 salgını gibi beklenmeyen yapısal kırılmaların etkisini yansıtmamaktadır.
+
+# Kaynakça
+
+[1] T.C. Kültür ve Turizm Bakanlığı, Yatırım ve İşletmeler Genel Müdürlüğü, "Sınır Giriş-Çıkış İstatistikleri". Erişim adresi: https://yigm.ktb.gov.tr/TR-9854/sinir-giris-cikis-istatistikleri.html
+
+[2] Alomaliye, "Giriş-Çıkış Yapan Ziyaretçiler (Yabancı ve Vatandaşlar) – Aralık 2015", 28.01.2016. Erişim adresi: https://www.alomaliye.com/2016/01/28/giris-cikis-yapan-ziyaretciler-yabanci-ve-vatandaslar-aralik-2015/
+
+[3] Alomaliye, "Aralık 2016 Yabancı Ziyaretçi", 31.01.2017. Erişim adresi: https://www.alomaliye.com/2017/01/31/aralik-2016-yabanci-ziyaretci/
+
+[4] Alomaliye, "Yabancı Ziyaretçilerin Yıllar ve Aylara Göre Dağılımı", 29.11.2019. Erişim adresi: https://www.alomaliye.com/2019/11/29/yabanci-ziyaretcilerin-yillar-ve-aylara-gore-dagilimi/
+
+[5] Kadılar, C. ve Öncel Çekim, H. (2020). SPSS ve R Uygulamalı Zaman Serileri Analizi (Genişletilmiş 3. baskı). Ankara: Seçkin Yayıncılık.
